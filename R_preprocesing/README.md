@@ -1,0 +1,1 @@
+This directory contains the R scripts used for RNA-seq data preprocessing, batch effect correction using ComBat-Seq, variance stabilizing transformation (VST), and robustness analyses across independent cohorts and cancer types.

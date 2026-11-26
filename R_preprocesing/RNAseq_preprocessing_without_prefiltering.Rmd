@@ -1,0 +1,1292 @@
+---
+title: "RNA-seq Preprocessing by Blocks"
+author: "Carolina Castaño"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+# Objective
+
+This document performs blockwise preprocessing of the public RNA-seq cohort:
+
+1. Data loading and verification.
+2. Exclusion of samples not assigned to train/test/validation.
+3. ComBat-Seq + DESeq() + filtering (>5) + vst(blind=FALSE) for all assigned samples.
+4. The same procedure for the training set only.
+5. Repeat the procedure, excluding one author at a time.
+6. Repeat the procedure, excluding one cancer type at a time.
+7. Consolidation of results.
+
+The expression matrix is assumed to be organized as follows:
+
+- Rows: genes.
+- Columns: samples.
+- First CSV column: gene identifier.
+- Values: non-negative integer raw counts.
+
+Sample identifiers must match `sample_id` in the metadata.
+
+
+
+```{r}
+packageVersion("rlang")
+packageVersion("DESeq2")
+packageVersion("sva")
+```
+
+---
+
+# 1. Configuration
+
+```{r setup, message=FALSE, warning=FALSE}
+options(stringsAsFactors = FALSE)
+
+SAVE_COMBAT_COUNTS <- FALSE
+SAVE_VST_CSV <- FALSE
+
+DIR_RESULTADOS <- "resultados_combat_vst"
+
+if (!dir.exists(DIR_RESULTADOS)) {
+  dir.create(DIR_RESULTADOS, recursive = TRUE)
+}
+```
+
+---
+
+# 2. Libraries
+
+```{r libraries, message=FALSE, warning=FALSE}
+
+library(sva)
+library(DESeq2)
+
+cat("Versions used in the analysis:\n")
+cat("R:", R.version.string, "\n")
+cat("sva:", as.character(packageVersion("sva")), "\n")
+cat("DESeq2:", as.character(packageVersion("DESeq2")), "\n")
+
+```
+
+---
+
+# 3. Load input files
+
+```{r load-data}
+archivo_conteos <- "conteos_crudos_codigos_nuevos.csv"
+archivo_clinico <- "datos_clinicos_unificados_tumor.csv"
+
+conteos <- read.csv(
+  archivo_conteos,
+  row.names = 1,
+  check.names = FALSE
+)
+
+conteos <- as.matrix(conteos)
+
+meta <- read.csv(
+  archivo_clinico,
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+cat("Count matrix dimensions (genes x samples):\n")
+print(dim(conteos))
+
+cat("\nMetadata dimensions:\n")
+print(dim(meta))
+
+cat("\nFirst samples in count matrix:\n")
+print(head(colnames(conteos)))
+
+cat("\nFirst samples in metadata:\n")
+print(head(meta$sample_id))
+```
+
+---
+
+# 4. Initial checks
+
+```{r checks}
+cat("Duplicates in count matrix columns:\n")
+print(anyDuplicated(colnames(conteos)))
+
+cat("\nDuplicates in sample_id:\n")
+print(anyDuplicated(meta$sample_id))
+
+faltan_en_conteos <- setdiff(meta$sample_id, colnames(conteos))
+faltan_en_meta <- setdiff(colnames(conteos), meta$sample_id)
+
+cat("\nMetadata samples missing from count matrix:\n")
+print(faltan_en_conteos)
+
+cat("\nCount matrix samples missing from metadata:\n")
+print(faltan_en_meta)
+
+if (length(faltan_en_conteos) > 0 ||
+    length(faltan_en_meta) > 0) {
+  stop("The count matrix and metadata do not contain exactly the same samples.")
+}
+
+meta <- meta[
+  match(colnames(conteos), meta$sample_id),
+  ,
+  drop = FALSE
+]
+
+cat("\nIdentical sample order in count matrix and metadata?\n")
+print(identical(colnames(conteos), meta$sample_id))
+
+cat("\nDistribution by split:\n")
+print(table(meta$historical_split, useNA = "ifany"))
+
+cat("\nDistribution by author/dataset:\n")
+print(table(meta$author_dataset))
+
+cat("\nDistribution by cancer type:\n")
+print(table(meta$tumor_type))
+
+cat("\nDistribution by response:\n")
+print(table(meta$response_label))
+```
+
+---
+
+# 5. Verify count integrity
+
+```{r count-integrity}
+if (anyNA(conteos)) {
+  stop("The matrix contains NA values.")
+}
+
+if (any(conteos < 0)) {
+  stop("The matrix contains negative values.")
+}
+
+if (!all(conteos == round(conteos))) {
+  stop("The matrix contains non-integer values; ComBat-Seq requires counts.")
+}
+
+storage.mode(conteos) <- "integer"
+
+cat("Counts verified: integers, non-negative, and free of NA values.\n")
+```
+
+---
+
+# 6. Exclude unassigned samples
+
+Only samples belonging to `train`, `test`, or `validation` are retained.
+
+```{r remove-unassigned}
+splits_validos <- c("train", "test", "validation")
+
+idx_asignadas <- meta$historical_split %in% splits_validos
+
+meta_excluidas <- meta[!idx_asignadas, , drop = FALSE]
+
+cat("Excluded samples:\n")
+print(
+  meta_excluidas[
+    ,
+    c(
+      "sample_id",
+      "author_dataset",
+      "tumor_type",
+      "response_label",
+      "historical_split"
+    ),
+    drop = FALSE
+  ]
+)
+
+write.csv(
+  meta_excluidas,
+  file.path(DIR_RESULTADOS, "muestras_excluidas_unassigned.csv"),
+  row.names = FALSE
+)
+
+meta_asignada <- meta[idx_asignadas, , drop = FALSE]
+
+conteos_asignados <- conteos[
+  ,
+  meta_asignada$sample_id,
+  drop = FALSE
+]
+
+stopifnot(
+  identical(
+    colnames(conteos_asignados),
+    meta_asignada$sample_id
+  )
+)
+
+cat("\nNumber of assigned samples:\n")
+print(nrow(meta_asignada))
+
+cat("\nSplits after exclusion:\n")
+print(table(meta_asignada$historical_split))
+```
+
+---
+
+# 7. General function: ComBat-Seq + VST
+
+This function reproduces the thesis procedure for each scenario: ComBat-Seq on raw counts (batch = cohort, group = response), followed by DESeq(dds), filtering genes with a total count > 5, and vst(dds, blind = FALSE) on the **already corrected** counts. No count-based gene prefiltering is performed before ComBat-Seq; GAST is explicitly excluded as described below.
+
+```{r function-combat-vst}
+run_combat_vst <- function(
+    counts_sub,
+    meta_sub,
+    scenario_name,
+    output_root = DIR_RESULTADOS,
+    save_combat_counts = SAVE_COMBAT_COUNTS,
+    save_vst_csv = SAVE_VST_CSV) {
+
+  cat("\n====================================================\n")
+  cat("SCENARIO:", scenario_name, "\n")
+  cat("====================================================\n")
+
+  stopifnot(
+    identical(
+      colnames(counts_sub),
+      meta_sub$sample_id
+    )
+  )
+  
+  # =====================================================
+  # EXCLUSION OF GAST IN ALL STABILITY SCENARIOS
+  # =====================================================
+  
+  if ("GAST" %in% rownames(counts_sub)) {
+  
+    counts_sub <- counts_sub[
+      rownames(counts_sub) != "GAST",
+      ,
+      drop = FALSE
+    ]
+  
+    cat("GAST gene excluded from the stability analysis.\n")
+  }
+  
+  cat("Remaining genes:", nrow(counts_sub), "\n")
+  
+   # =====================================================
+
+  # No count-based gene prefiltering before ComBat-Seq.
+  # All genes in the raw count matrix are retained except GAST.
+  cat("Samples:", ncol(counts_sub), "\n")
+  cat("Genes before ComBat-Seq (without count-based prefiltering):", nrow(counts_sub), "\n")
+
+  # Factors
+  meta_sub$author_dataset <- factor(meta_sub$author_dataset)
+  meta_sub$response_label <- factor(
+    meta_sub$response_label,
+    levels = c("NR", "R")
+  )
+
+  if (nlevels(meta_sub$author_dataset) < 2) {
+    stop("The scenario contains fewer than two batches/authors.")
+  }
+
+  if (nlevels(droplevels(meta_sub$response_label)) < 2) {
+    stop("The scenario does not contain both response classes.")
+  }
+
+  # ComBat-Seq
+  combat_counts <- ComBat_seq(
+    counts = counts_sub,
+    batch = meta_sub$author_dataset,
+    group = meta_sub$response_label,
+    full_mod = TRUE
+  )
+
+  # DESeq2 requires integer counts
+  
+  combat_counts <- round(combat_counts)
+  # Integrity checks after ComBat-Seq
+  cat("Count range after ComBat-Seq:\n")
+  print(range(combat_counts, na.rm = TRUE))
+  
+  cat("Maximum value:\n")
+  print(max(combat_counts, na.rm = TRUE))
+  
+  cat("Number of NA values:\n")
+  print(sum(is.na(combat_counts)))
+  
+  cat("Number of negative values:\n")
+  print(sum(combat_counts < 0, na.rm = TRUE))
+  
+  if (anyNA(combat_counts)) {
+    stop("ComBat-Seq produced NA values.")
+  }
+  
+  if (any(combat_counts < 0)) {
+    stop("ComBat-Seq produced negative counts.")
+  }
+
+  # ========================================================
+  # DESeq2 + VST: ORIGINAL thesis procedure
+  # IMPORTANT: use combat_counts, NOT counts_sub.
+  # ========================================================
+  combat_counts <- as.matrix(combat_counts)
+  storage.mode(combat_counts) <- "integer"
+
+  coldata <- data.frame(
+    row.names = meta_sub$sample_id,
+    X0 = factor(meta_sub$response_label, levels = c("NR", "R"))
+  )
+
+  stopifnot(identical(colnames(combat_counts), rownames(coldata)))
+
+  dds <- DESeqDataSetFromMatrix(
+    countData = combat_counts,
+    colData = coldata,
+    design = ~ X0
+  )
+
+  # Same order as in the thesis: run DESeq BEFORE applying the >5 filter
+  dds <- DESeq(dds, quiet = TRUE)
+
+  # Original thesis filter, applied to ComBat-Seq-corrected counts
+  dds <- dds[rowSums(counts(dds)) > 5, ]
+  if (nrow(dds) == 0L) {
+    stop("No genes remained after the > 5 filter.")
+  }
+
+  # Same method as in the thesis; do not call varianceStabilizingTransformation()
+  # directly or estimateDispersions() manually.
+  # DESeq2::vst requires enough genes with adequate counts
+  # to estimate the dispersion trend (default nsub=1000).
+  vst_obj <- vst(dds, blind = FALSE)
+  vst_matrix <- assay(vst_obj)
+
+  cat("Genes after the original filter (>5):", nrow(vst_matrix), "\n")
+  if ("SFTPC" %in% rownames(vst_matrix)) {
+    cat("SFTPC summary after VST:\n")
+    print(summary(as.numeric(vst_matrix["SFTPC", ])))
+  }
+
+  # Scenario directory
+  scenario_dir <- file.path(
+    output_root,
+    scenario_name
+  )
+
+  if (!dir.exists(scenario_dir)) {
+    dir.create(
+      scenario_dir,
+      recursive = TRUE
+    )
+  }
+
+  # Always save VST as an RDS file
+  saveRDS(
+    vst_matrix,
+    file.path(
+      scenario_dir,
+      "vst_matrix.rds"
+    )
+  )
+
+  # Metadata used
+  write.csv(
+    meta_sub,
+    file.path(
+      scenario_dir,
+      "metadata.csv"
+    ),
+    row.names = FALSE
+  )
+
+  # Included genes
+  write.csv(
+    data.frame(gene_id = rownames(vst_matrix)),
+    file.path(
+      scenario_dir,
+      "genes_incluidos.csv"
+    ),
+    row.names = FALSE
+  )
+
+  # Author-by-response distribution
+  autor_resp <- as.data.frame(
+    table(
+      meta_sub$author_dataset,
+      meta_sub$response_label
+    )
+  )
+
+  names(autor_resp) <- c(
+    "author_dataset",
+    "response_label",
+    "n"
+  )
+
+  write.csv(
+    autor_resp,
+    file.path(
+      scenario_dir,
+      "autor_por_respuesta.csv"
+    ),
+    row.names = FALSE
+  )
+
+  # Cancer-type-by-response distribution
+  tumor_resp <- as.data.frame(
+    table(
+      meta_sub$tumor_type,
+      meta_sub$response_label
+    )
+  )
+
+  names(tumor_resp) <- c(
+    "tumor_type",
+    "response_label",
+    "n"
+  )
+
+  write.csv(
+    tumor_resp,
+    file.path(
+      scenario_dir,
+      "tumor_por_respuesta.csv"
+    ),
+    row.names = FALSE
+  )
+
+  # Save ComBat-Seq-corrected counts (before VST) if requested
+  if (save_combat_counts) {
+    saveRDS(
+      combat_counts,
+      file.path(
+        scenario_dir,
+        "combat_counts.rds"
+      )
+    )
+  }
+
+  # Optional compressed VST CSV
+  if (save_vst_csv) {
+    con <- gzfile(
+      file.path(
+        scenario_dir,
+        "vst_matrix.csv.gz"
+      ),
+      "wt"
+    )
+
+    write.csv(
+      vst_matrix,
+      con
+    )
+
+    close(con)
+  }
+
+  resumen <- data.frame(
+    scenario = scenario_name,
+    n_samples = ncol(vst_matrix),
+    n_genes = nrow(vst_matrix),
+    n_authors = length(unique(meta_sub$author_dataset)),
+    n_tumor_types = length(unique(meta_sub$tumor_type)),
+    n_NR = sum(meta_sub$response_label == "NR"),
+    n_R = sum(meta_sub$response_label == "R"),
+    stringsAsFactors = FALSE
+  )
+
+  write.csv(
+    resumen,
+    file.path(
+      scenario_dir,
+      "resumen_escenario.csv"
+    ),
+    row.names = FALSE
+  )
+
+  invisible(
+    list(
+      vst = vst_matrix,
+      metadata = meta_sub,
+      summary = resumen
+    )
+  )
+}
+```
+
+---
+
+# 8. Scenario 1: all assigned samples
+
+Includes train + test + validation after removing unassigned samples.
+
+```{r all-assigned}
+resultado_all <- run_combat_vst(
+  counts_sub = conteos_asignados,
+  meta_sub = meta_asignada,
+  scenario_name = "01_all_assigned"
+)
+
+resultado_all$summary
+```
+
+---
+
+# 9. Scenario 2: training set only
+
+```{r train-only}
+meta_train <- meta_asignada[
+  meta_asignada$historical_split == "train",
+  ,
+  drop = FALSE
+]
+
+conteos_train <- conteos_asignados[
+  ,
+  meta_train$sample_id,
+  drop = FALSE
+]
+
+stopifnot(
+  identical(
+    colnames(conteos_train),
+    meta_train$sample_id
+  )
+)
+
+cat("Number of training samples:\n")
+print(nrow(meta_train))
+
+print(table(meta_train$response_label))
+
+resultado_train <- run_combat_vst(
+  counts_sub = conteos_train,
+  meta_sub = meta_train,
+  scenario_name = "02_train_only"
+)
+
+resultado_train$summary
+```
+
+---
+
+# 10. Leave-one-author-out: all assigned samples
+
+At each iteration, one author/dataset is completely removed, and ComBat-Seq + VST is rerun starting from raw counts.
+
+```{r}
+# Merge Der and McDermott into a single author/dataset
+meta$author_dataset[
+  meta$author_dataset %in% c("Der", "McDermott")
+] <- "McDermott"
+
+table(meta$author_dataset)
+```
+```{r}
+meta_asignada$author_dataset[
+  meta_asignada$author_dataset %in% c("Der", "McDermott")
+] <- "McDermott"
+
+table(meta_asignada$author_dataset)
+```
+```{r}
+table(meta_asignada$author_dataset)
+
+sort(unique(meta_asignada$author_dataset))
+```
+
+
+```{r leave-one-author-all}
+autores <- sort(
+  unique(meta_asignada$author_dataset)
+)
+
+# Previous optional exclusion of Mariathasan (currently disabled)
+# This cohort represents 296 of 614 samples (~48% of the cohort).
+#autores <- setdiff(autores, "Mariathasan")
+# Previous option to continue only with remaining authors (disabled)
+# The current loop includes Mariathasan.
+
+#autores <- c("KIM2", "Liu", "McDermott", "RIAZ")
+
+print(autores)
+
+resumen_autores_all <- list()
+
+for (autor_excluido in autores) {
+  cat("\nProcessing exclusion of:", autor_excluido, "\n")
+
+  idx <- meta_asignada$author_dataset != autor_excluido
+
+  meta_tmp <- meta_asignada[
+    idx,
+    ,
+    drop = FALSE
+  ]
+
+  counts_tmp <- conteos_asignados[
+    ,
+    meta_tmp$sample_id,
+    drop = FALSE
+  ]
+
+  nombre <- paste0(
+    "03_leave_one_author_out_all/",
+    gsub(
+      "[^A-Za-z0-9_-]",
+      "_",
+      autor_excluido
+    )
+  )
+
+  res <- run_combat_vst(
+    counts_sub = counts_tmp,
+    meta_sub = meta_tmp,
+    scenario_name = nombre
+  )
+
+  x <- res$summary
+  x$excluded_author <- autor_excluido
+
+  resumen_autores_all[[autor_excluido]] <- x
+
+  rm(res, counts_tmp, meta_tmp)
+  gc()
+}
+
+resumen_autores_all <- do.call(
+  rbind,
+  resumen_autores_all
+)
+
+write.csv(
+  resumen_autores_all,
+  file.path(
+    DIR_RESULTADOS,
+    "resumen_leave_one_author_out_all.csv"
+  ),
+  row.names = FALSE
+)
+
+resumen_autores_all
+```
+
+```{r prueba-mariathasan, eval=FALSE}
+autor_excluido <- "Mariathasan"
+
+idx <- meta_asignada$author_dataset != autor_excluido
+
+meta_tmp <- meta_asignada[
+  idx,
+  ,
+  drop = FALSE
+]
+
+counts_tmp <- conteos_asignados[
+  ,
+  meta_tmp$sample_id,
+  drop = FALSE
+]
+
+prueba_mariathasan <- run_combat_vst(
+  counts_sub = counts_tmp,
+  meta_sub = meta_tmp,
+  scenario_name = "PRUEBA_sin_Mariathasan"
+)
+```
+
+```{r diagnostico-combat-mariathasan, eval=TRUE}
+# ============================================================
+# DIAGNOSTIC: ComBat-Seq WITHOUT MARIATHASAN
+# ============================================================
+
+autor_excluido <- "Mariathasan"
+
+idx <- meta_asignada$author_dataset != autor_excluido
+
+meta_diag <- meta_asignada[idx, , drop = FALSE]
+
+counts_diag <- conteos_asignados[
+  ,
+  meta_diag$sample_id,
+  drop = FALSE
+]
+
+# No prefiltering: use all genes in the diagnostic scenario.
+
+# Factors
+batch_diag <- factor(meta_diag$author_dataset)
+
+group_diag <- factor(
+  meta_diag$response_label,
+  levels = c("NR", "R")
+)
+
+# Before ComBat-Seq
+cat("BEFORE COMBAT-SEQ\n")
+cat("Maximum:", max(counts_diag), "\n")
+
+pos_original <- which(
+  counts_diag == max(counts_diag),
+  arr.ind = TRUE
+)
+
+print(
+  data.frame(
+    gene = rownames(counts_diag)[pos_original[, "row"]],
+    sample = colnames(counts_diag)[pos_original[, "col"]],
+    count = counts_diag[pos_original]
+  )
+)
+
+# ComBat-Seq
+combat_diag <- ComBat_seq(
+  counts = counts_diag,
+  batch = batch_diag,
+  group = group_diag,
+  full_mod = TRUE
+)
+
+cat("\nAFTER COMBAT-SEQ\n")
+cat("Maximum:", max(combat_diag), "\n")
+
+# The 20 largest adjusted values
+idx_top <- order(
+  combat_diag,
+  decreasing = TRUE
+)[1:20]
+
+pos_top <- arrayInd(
+  idx_top,
+  dim(combat_diag)
+)
+
+top20 <- data.frame(
+  gene = rownames(combat_diag)[pos_top[, 1]],
+  sample = colnames(combat_diag)[pos_top[, 2]],
+  count_original = counts_diag[pos_top],
+  count_combat = combat_diag[pos_top]
+)
+
+top20$factor_aumento <-
+  top20$count_combat /
+  pmax(top20$count_original, 1)
+
+print(top20)
+
+# Clinical information for the affected samples
+muestras_top <- unique(top20$sample)
+
+print(
+  meta_diag[
+    match(muestras_top, meta_diag$sample_id),
+    c(
+      "sample_id",
+      "author_dataset",
+      "tumor_type",
+      "response_label"
+    ),
+    drop = FALSE
+  ]
+)
+```
+```{r}
+# Original GAST counts by cohort
+
+datos_gast <- data.frame(
+  cohorte = meta_asignada$author_dataset,
+  respuesta = meta_asignada$response_label,
+  conteo_GAST = as.numeric(
+    conteos_asignados["GAST", meta_asignada$sample_id]
+  )
+)
+
+aggregate(
+  conteo_GAST ~ cohorte,
+  data = datos_gast,
+  FUN = function(x) c(
+    mediana = median(x),
+    maximo = max(x),
+    ceros = sum(x == 0),
+    muestras = length(x)
+  )
+)
+
+# Original GAST counts by cohort
+
+datos_gast <- data.frame(
+  cohorte = meta_asignada$author_dataset,
+  conteo = as.numeric(
+    conteos_asignados["GAST", meta_asignada$sample_id]
+  )
+)
+
+tabla_gast <- aggregate(
+  conteo ~ cohorte,
+  data = datos_gast,
+  FUN = function(x) c(
+    mediana = median(x),
+    maximo = max(x),
+    ceros = sum(x == 0),
+    muestras = length(x)
+  )
+)
+
+# Explicitly display the table
+print(tabla_gast)
+```
+```{r}
+# Genes with counts exceeding the maximum integer value in R
+
+limite <- .Machine$integer.max
+
+genes_extremos <- rownames(combat_diag)[
+  rowSums(combat_diag > limite, na.rm = TRUE) > 0
+]
+
+cat("Number of affected genes:", length(genes_extremos), "\n")
+
+print(genes_extremos)
+```
+```{r}
+# 1. Exclude samples from Mariathasan
+meta_tmp <- meta_asignada[
+  meta_asignada$author_dataset != "Mariathasan",
+  ,
+  drop = FALSE
+]
+
+# 2. Select counts for the remaining samples
+counts_tmp <- conteos_asignados[
+  ,
+  meta_tmp$sample_id,
+  drop = FALSE
+]
+
+# 3. Temporarily exclude the GAST gene
+counts_sin_gast <- counts_tmp[
+  rownames(counts_tmp) != "GAST",
+  ,
+  drop = FALSE
+]
+
+# 4. Run ComBat-Seq + DESeq2 + VST
+prueba_sin_gast <- run_combat_vst(
+  counts_sub = counts_sin_gast,
+  meta_sub = meta_tmp,
+  scenario_name = "DIAGNOSTICO_sin_Mariathasan_sin_GAST"
+)
+
+# 5. Display results
+print(prueba_sin_gast$summary)
+```
+
+
+```{r}
+# ============================================================
+# DIAGNOSTIC OF THE GAST GENE BEFORE COMBAT-SEQ
+# ============================================================
+
+gast <- counts_diag["GAST", ]
+
+gast_df <- data.frame(
+  sample_id = names(gast),
+  GAST = as.numeric(gast),
+  author_dataset = meta_diag$author_dataset[
+    match(names(gast), meta_diag$sample_id)
+  ],
+  tumor_type = meta_diag$tumor_type[
+    match(names(gast), meta_diag$sample_id)
+  ],
+  response_label = meta_diag$response_label[
+    match(names(gast), meta_diag$sample_id)
+  ]
+)
+
+# Summary by author
+resumen_gast_autor <- do.call(
+  rbind,
+  lapply(
+    split(gast_df, gast_df$author_dataset),
+    function(x) {
+      data.frame(
+        n = nrow(x),
+        ceros = sum(x$GAST == 0),
+        pct_ceros = round(mean(x$GAST == 0) * 100, 1),
+        min = min(x$GAST),
+        mediana = median(x$GAST),
+        media = mean(x$GAST),
+        max = max(x$GAST)
+      )
+    }
+  )
+)
+
+resumen_gast_autor
+```
+
+
+```{r}
+# Samples with the highest original GAST expression
+gast_df[
+  order(gast_df$GAST, decreasing = TRUE),
+][1:30, ]
+```
+
+```{r}
+gast_todos <- conteos_asignados["GAST", ]
+
+gast_todos_df <- data.frame(
+  sample_id = names(gast_todos),
+  GAST = as.numeric(gast_todos),
+  author_dataset = meta_asignada$author_dataset[
+    match(names(gast_todos), meta_asignada$sample_id)
+  ]
+)
+
+aggregate(
+  GAST ~ author_dataset,
+  data = gast_todos_df,
+  FUN = function(x) {
+    c(
+      n = length(x),
+      pct_ceros = mean(x == 0) * 100,
+      mediana = median(x),
+      max = max(x)
+    )
+  }
+)
+```
+
+```{r}
+resumen_gast_todos <- aggregate(
+  GAST ~ author_dataset,
+  data = gast_todos_df,
+  FUN = function(x) {
+    c(
+      n = length(x),
+      pct_ceros = round(mean(x == 0) * 100, 1),
+      mediana = median(x),
+      max = max(x)
+    )
+  }
+)
+
+print(resumen_gast_todos)
+```
+
+---
+
+# 11. Leave-one-author-out: training set only
+
+```{r leave-one-author-train}
+autores_train <- sort(
+  unique(meta_train$author_dataset)
+)
+
+resumen_autores_train <- list()
+
+for (autor_excluido in autores_train) {
+
+  idx <- meta_train$author_dataset != autor_excluido
+
+  meta_tmp <- meta_train[
+    idx,
+    ,
+    drop = FALSE
+  ]
+
+  counts_tmp <- conteos_train[
+    ,
+    meta_tmp$sample_id,
+    drop = FALSE
+  ]
+
+  nombre <- paste0(
+    "04_leave_one_author_out_train/",
+    gsub(
+      "[^A-Za-z0-9_-]",
+      "_",
+      autor_excluido
+    )
+  )
+
+  res <- run_combat_vst(
+    counts_sub = counts_tmp,
+    meta_sub = meta_tmp,
+    scenario_name = nombre
+  )
+
+  x <- res$summary
+  x$excluded_author <- autor_excluido
+
+  resumen_autores_train[[autor_excluido]] <- x
+
+  rm(res, counts_tmp, meta_tmp)
+  gc()
+}
+
+resumen_autores_train <- do.call(
+  rbind,
+  resumen_autores_train
+)
+
+write.csv(
+  resumen_autores_train,
+  file.path(
+    DIR_RESULTADOS,
+    "resumen_leave_one_author_out_train.csv"
+  ),
+  row.names = FALSE
+)
+
+resumen_autores_train
+```
+
+---
+
+# 12. Leave-one-cancer-type-out: all assigned samples
+
+```{r leave-one-tumor-all}
+tumores <- sort(
+  unique(meta_asignada$tumor_type)
+)
+
+# Exclude Urothelial because removing it eliminates 296 samples
+# and ComBat-Seq exhibits numerical instability
+tumores <- setdiff(tumores, "Urothelial")
+
+print(tumores)
+
+resumen_tumores_all <- list()
+
+for (tumor_excluido in tumores) {
+
+  idx <- meta_asignada$tumor_type != tumor_excluido
+
+  meta_tmp <- meta_asignada[
+    idx,
+    ,
+    drop = FALSE
+  ]
+
+  counts_tmp <- conteos_asignados[
+    ,
+    meta_tmp$sample_id,
+    drop = FALSE
+  ]
+
+  nombre <- paste0(
+    "05_leave_one_tumor_out_all/",
+    gsub(
+      "[^A-Za-z0-9_-]",
+      "_",
+      tumor_excluido
+    )
+  )
+
+  res <- run_combat_vst(
+    counts_sub = counts_tmp,
+    meta_sub = meta_tmp,
+    scenario_name = nombre
+  )
+
+  x <- res$summary
+  x$excluded_tumor <- tumor_excluido
+
+  resumen_tumores_all[[tumor_excluido]] <- x
+
+  rm(res, counts_tmp, meta_tmp)
+  gc()
+}
+
+resumen_tumores_all <- do.call(
+  rbind,
+  resumen_tumores_all
+)
+
+write.csv(
+  resumen_tumores_all,
+  file.path(
+    DIR_RESULTADOS,
+    "resumen_leave_one_tumor_out_all.csv"
+  ),
+  row.names = FALSE
+)
+
+resumen_tumores_all
+```
+
+---
+
+# 13. Leave-one-cancer-type-out: training set only
+
+```{r leave-one-tumor-train}
+tumores_train <- sort(
+  unique(meta_train$tumor_type)
+)
+
+resumen_tumores_train <- list()
+
+for (tumor_excluido in tumores_train) {
+
+  idx <- meta_train$tumor_type != tumor_excluido
+
+  meta_tmp <- meta_train[
+    idx,
+    ,
+    drop = FALSE
+  ]
+
+  counts_tmp <- conteos_train[
+    ,
+    meta_tmp$sample_id,
+    drop = FALSE
+  ]
+
+  nombre <- paste0(
+    "06_leave_one_tumor_out_train/",
+    gsub(
+      "[^A-Za-z0-9_-]",
+      "_",
+      tumor_excluido
+    )
+  )
+
+  res <- run_combat_vst(
+    counts_sub = counts_tmp,
+    meta_sub = meta_tmp,
+    scenario_name = nombre
+  )
+
+  x <- res$summary
+  x$excluded_tumor <- tumor_excluido
+
+  resumen_tumores_train[[tumor_excluido]] <- x
+
+  rm(res, counts_tmp, meta_tmp)
+  gc()
+}
+
+resumen_tumores_train <- do.call(
+  rbind,
+  resumen_tumores_train
+)
+
+write.csv(
+  resumen_tumores_train,
+  file.path(
+    DIR_RESULTADOS,
+    "resumen_leave_one_tumor_out_train.csv"
+  ),
+  row.names = FALSE
+)
+
+resumen_tumores_train
+```
+
+---
+
+# 14. General scenario manifest
+
+```{r manifest}
+manifest <- rbind(
+  resultado_all$summary,
+  resultado_train$summary
+)
+
+if (exists("resumen_autores_all")) {
+  manifest <- rbind(
+    manifest,
+    resumen_autores_all[
+      ,
+      names(resultado_all$summary),
+      drop = FALSE
+    ]
+  )
+}
+
+if (exists("resumen_autores_train")) {
+  manifest <- rbind(
+    manifest,
+    resumen_autores_train[
+      ,
+      names(resultado_all$summary),
+      drop = FALSE
+    ]
+  )
+}
+
+if (exists("resumen_tumores_all")) {
+  manifest <- rbind(
+    manifest,
+    resumen_tumores_all[
+      ,
+      names(resultado_all$summary),
+      drop = FALSE
+    ]
+  )
+}
+
+if (exists("resumen_tumores_train")) {
+  manifest <- rbind(
+    manifest,
+    resumen_tumores_train[
+      ,
+      names(resultado_all$summary),
+      drop = FALSE
+    ]
+  )
+}
+
+write.csv(
+  manifest,
+  file.path(
+    DIR_RESULTADOS,
+    "manifest_all_scenarios.csv"
+  ),
+  row.names = FALSE
+)
+
+manifest
+```
+
+---
+
+# 15. Save session information
+
+```{r session-info}
+capture.output(
+  sessionInfo(),
+  file = file.path(
+    DIR_RESULTADOS,
+    "sessionInfo.txt"
+  )
+)
+
+sessionInfo()
+```
+
+---
+
+# Methodological note
+
+This document generates two types of analyses:
+
+- **All assigned samples:** useful for reproducing global preprocessing of the cohort.
+- **Training set only:** more appropriate when feature selection must be performed exclusively on the training set.
+
+In the leave-one-out analyses, ComBat-Seq and VST are recalculated from scratch after removing the corresponding author or cancer type. A globally corrected matrix is not used as the starting point for subsequently removing columns.
+
+
+## Change log
+
+- ComBat-Seq is applied to raw counts with `batch = author_dataset` and `group = response_label`.
+- `dds` is constructed **from `combat_counts`**, with `design = ~ X0`.
+- `DESeq(dds)` is executed **before** applying the `rowSums(counts(dds)) > 5` filter.
+- `vst(dds, blind = FALSE)` is used as in the thesis.
+- No count-based gene prefiltering is performed before ComBat-Seq; GAST is explicitly excluded, and the original `rowSums(counts(dds)) > 5` filter is applied after `DESeq(dds)`.
+- The `01_all_assigned` scenario is descriptive/diagnostic; it must not be used for leakage-free gene selection or model evaluation.
+- Response-supervised normalization must also be considered within each fold when estimating performance through cross-validation; `02_train_only` avoids using TEST but does not, by itself, eliminate all potential leakage between folds.
